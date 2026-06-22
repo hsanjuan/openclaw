@@ -172,6 +172,7 @@ export type QaTransportAdapter = {
   }) => Promise<void>;
   buildAgentDelivery: (params: { target: string }) => {
     channel: string;
+    to?: string;
     replyChannel: string;
     replyTo: string;
   };
@@ -232,6 +233,7 @@ export abstract class QaStateBackedTransportAdapter implements QaTransportAdapte
   }) => Promise<void>;
   abstract buildAgentDelivery: (params: { target: string }) => {
     channel: string;
+    to?: string;
     replyChannel: string;
     replyTo: string;
   };

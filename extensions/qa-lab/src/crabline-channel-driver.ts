@@ -1,21 +1,15 @@
-// Qa Lab plugin module models Crabline channel-driver metadata.
-import { execFile } from "node:child_process";
+// Qa Lab plugin module models Crabline fake-provider channel-driver metadata.
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { promisify } from "node:util";
-import type { CatalogEntry, ManifestDefinition, ProviderAdapter, Registry } from "crabline";
-import { resolvePreferredOpenClawTmpDir } from "openclaw/plugin-sdk/temp-path";
-import {
-  createQaCrablineCatalogManifestInput,
-  createQaCrablineManifestInput,
-  parseQaCrablineManifest,
-  type QaCrablineManifestSchema,
-} from "./crabline-manifest.js";
+import type {
+  CrablineFakeProviderChannel,
+  CrablineFakeProviderManifest,
+  StartedOpenClawCrablineAdapter,
+} from "crabline";
+import { fetchWithSsrFGuard } from "openclaw/plugin-sdk/ssrf-runtime";
 
-const execFileAsync = promisify(execFile);
-
-export type QaCrablineChannelId = string;
+export type QaCrablineChannelId = CrablineFakeProviderChannel;
 
 export type QaCrablineChannelDriverSelection = {
   channel: QaCrablineChannelId;
@@ -24,10 +18,48 @@ export type QaCrablineChannelDriverSelection = {
   smokeArtifactPath: typeof QA_CRABLINE_CHANNEL_SMOKE_PATH;
 };
 
-export const QA_CRABLINE_CHANNEL_CAPABILITY_MATRIX_PATH = "crabline-channel-capability-matrix.json";
-export const QA_CRABLINE_CHANNEL_SMOKE_PATH = "crabline-channel-smoke.json";
-export const QA_CRABLINE_MANIFEST_PATH = "crabline-smoke.json";
+export const QA_CRABLINE_CHANNEL_CAPABILITY_MATRIX_PATH =
+  "crabline-fake-provider-capabilities.json";
+export const QA_CRABLINE_CHANNEL_SMOKE_PATH = "crabline-fake-provider-smoke.json";
+export const QA_CRABLINE_MANIFEST_PATH = "crabline-fake-provider-server.json";
 export const QA_CRABLINE_DEFAULT_CHANNEL = "telegram";
+
+type CrablineRuntimeModule = {
+  CRABLINE_FAKE_PROVIDER_CHANNELS: readonly string[];
+  isCrablineFakeProviderChannel: (value: string) => value is CrablineFakeProviderChannel;
+  startOpenClawCrablineAdapter: (params: {
+    channel: CrablineFakeProviderChannel;
+    openclawConfig?: Record<string, unknown>;
+    recorderPath?: string;
+  }) => Promise<StartedOpenClawCrablineAdapter>;
+};
+
+export type QaCrablineChannelDriverSmokeResult = {
+  capabilityReport: unknown;
+  manifestPath: string;
+  smoke: unknown;
+};
+
+async function loadCrablineRuntime(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<CrablineRuntimeModule> {
+  const explicitRuntime = env.OPENCLAW_QA_CRABLINE_RUNTIME?.trim();
+  if (explicitRuntime) {
+    return (await import(
+      pathToFileURL(path.resolve(explicitRuntime)).href
+    )) as unknown as CrablineRuntimeModule;
+  }
+  return (await import("crabline")) as unknown as CrablineRuntimeModule;
+}
+
+async function readSupportedCrablineChannels(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<QaCrablineChannelId[]> {
+  const runtime = await loadCrablineRuntime(env);
+  return runtime.CRABLINE_FAKE_PROVIDER_CHANNELS.filter((channel) =>
+    runtime.isCrablineFakeProviderChannel(channel),
+  );
+}
 
 export async function normalizeQaCrablineChannel(
   input?: string | null,
@@ -35,8 +67,8 @@ export async function normalizeQaCrablineChannel(
 ): Promise<QaCrablineChannelId> {
   const normalized = input?.trim().toLowerCase() || QA_CRABLINE_DEFAULT_CHANNEL;
   const supportedChannels = await readSupportedCrablineChannels(env ?? process.env);
-  if (supportedChannels.includes(normalized)) {
-    return normalized;
+  if (supportedChannels.includes(normalized as QaCrablineChannelId)) {
+    return normalized as QaCrablineChannelId;
   }
   throw new Error(
     `--channel must be one of ${supportedChannels.join(", ")} for --channel-driver crabline, got "${input}".`,
@@ -56,153 +88,22 @@ export async function resolveQaCrablineChannelDriverSelection(params: {
   };
 }
 
-type CrablineCommandResult = {
-  command: string[];
-  stderr: string;
-  stdout: string;
-};
-
-type CrablineCommandError = Error & {
-  code?: string;
-};
-
-type CrablineRuntimeModule = {
-  ManifestSchema: QaCrablineManifestSchema;
-  createRegistry: (manifest: ManifestDefinition, manifestPath: string) => Registry;
-};
-
-export type QaCrablineChannelDriverSmokeResult = {
-  capabilityReport: unknown;
-  manifestPath: string;
-  smoke: unknown;
-};
-
-function resolveCrablineCommand(env: NodeJS.ProcessEnv) {
-  const explicitCli = env.OPENCLAW_QA_CRABLINE_BIN?.trim();
-  if (explicitCli) {
-    return {
-      file: process.execPath,
-      argsPrefix: [explicitCli],
-      displayPrefix: ["node", explicitCli],
-    };
+async function probeCrablineTelegramServer(manifest: CrablineFakeProviderManifest) {
+  if (manifest.provider !== "telegram") {
+    throw new Error(`Crabline fake-provider smoke does not support ${String(manifest.provider)}.`);
   }
-  return {
-    file: "crabline",
-    argsPrefix: [] as string[],
-    displayPrefix: ["crabline"],
-  };
-}
-
-async function loadCrablineRuntime(env: NodeJS.ProcessEnv): Promise<CrablineRuntimeModule> {
-  const explicitRuntime = env.OPENCLAW_QA_CRABLINE_RUNTIME?.trim();
-  if (explicitRuntime) {
-    return (await import(
-      pathToFileURL(path.resolve(explicitRuntime)).href
-    )) as unknown as CrablineRuntimeModule;
-  }
-  return (await import("crabline")) as unknown as CrablineRuntimeModule;
-}
-
-async function runCrablineJsonCommand(params: {
-  args: readonly string[];
-  cwd: string;
-  env?: NodeJS.ProcessEnv;
-}): Promise<{ json: unknown; result: CrablineCommandResult }> {
-  const env = params.env ?? process.env;
-  const crabline = resolveCrablineCommand(env);
-  const command = [...crabline.argsPrefix, "--json", ...params.args];
-  const displayCommand = [...crabline.displayPrefix, "--json", ...params.args];
+  const { response, release } = await fetchWithSsrFGuard({
+    url: `${manifest.endpoints.apiRoot}/bot${manifest.botToken}/getMe`,
+    policy: { allowPrivateNetwork: true },
+    auditContext: "qa-lab-crabline-telegram-smoke",
+  });
   try {
-    const result = await execFileAsync(crabline.file, command, {
-      cwd: params.cwd,
-      encoding: "utf8",
-      env,
-      maxBuffer: 1024 * 1024,
-    });
-    const stdout = result.stdout;
-    return {
-      json: JSON.parse(stdout),
-      result: {
-        command: displayCommand,
-        stderr: result.stderr,
-        stdout,
-      },
-    };
-  } catch (error) {
-    const childError = error as Error & {
-      code?: number | string;
-      stderr?: string | Buffer;
-      stdout?: string | Buffer;
-    };
-    const stdout = childError.stdout?.toString() ?? "";
-    const stderr = childError.stderr?.toString() ?? "";
-    const details = [stderr.trim(), stdout.trim()].filter(Boolean).join("\n");
-    const hint =
-      childError.code === "ENOENT"
-        ? " Install crabline on PATH or set OPENCLAW_QA_CRABLINE_BIN to a Crabline CLI JavaScript file."
-        : "";
-    const wrappedError = new Error(
-      `Crabline command failed (${displayCommand.join(" ")}): ${details || childError.message}.${hint}`,
-      { cause: error },
-    ) as CrablineCommandError;
-    wrappedError.code = typeof childError.code === "string" ? childError.code : undefined;
-    throw wrappedError;
-  }
-}
-
-function parseCrablineProviderCatalogChannels(payload: unknown): QaCrablineChannelId[] {
-  const support = (payload as { support?: unknown }).support;
-  if (!Array.isArray(support)) {
-    throw new Error("Crabline providers output did not include a support catalog.");
-  }
-  const channels = support
-    .flatMap((entry) => {
-      if (!entry || typeof entry !== "object") {
-        return [];
-      }
-      const candidate = entry as Partial<CatalogEntry>;
-      return candidate.status === "ready" &&
-        typeof candidate.platform === "string" &&
-        candidate.platform !== "loopback"
-        ? [candidate.platform]
-        : [];
-    })
-    .toSorted((left, right) => left.localeCompare(right));
-  return [...new Set(channels)];
-}
-
-async function readSupportedCrablineChannels(
-  env: NodeJS.ProcessEnv,
-): Promise<QaCrablineChannelId[]> {
-  const tempDir = await fs.mkdtemp(
-    path.join(resolvePreferredOpenClawTmpDir(), "qa-crabline-catalog-"),
-  );
-  try {
-    const manifestPath = path.join(tempDir, "crabline-catalog.json");
-    const manifestInput = createQaCrablineCatalogManifestInput();
-    await fs.writeFile(manifestPath, `${JSON.stringify(manifestInput, null, 2)}\n`, "utf8");
-    const providers = env.OPENCLAW_QA_CRABLINE_BIN?.trim()
-      ? (
-          await runCrablineJsonCommand({
-            args: ["--config", manifestPath, "providers"],
-            cwd: tempDir,
-            env,
-          })
-        ).json
-      : await (async () => {
-          const runtime = await loadCrablineRuntime(env);
-          const manifest = parseQaCrablineManifest(runtime.ManifestSchema, manifestInput);
-          return {
-            support: runtime.createRegistry(manifest, manifestPath).catalog,
-          };
-        })();
-    const supportedChannels = parseCrablineProviderCatalogChannels(providers);
-    if (supportedChannels.length === 0) {
-      throw new Error("Crabline did not report any ready channel providers.");
+    if (!response.ok) {
+      throw new Error(`Crabline Telegram getMe probe failed with HTTP ${response.status}.`);
     }
-    return supportedChannels;
+    return await response.json();
   } finally {
-    await fs.rm(tempDir, { recursive: true, force: true });
+    await release();
   }
 }
 
@@ -213,73 +114,47 @@ export async function runQaCrablineChannelDriverSmoke(
     outputDir: string;
   },
 ): Promise<QaCrablineChannelDriverSmokeResult> {
-  const env = params.env ?? process.env;
+  const runtime = await loadCrablineRuntime(params.env ?? process.env);
   const manifestPath = path.join(params.outputDir, QA_CRABLINE_MANIFEST_PATH);
-  const { fixtureId, manifest: manifestInput } = createQaCrablineManifestInput(selection.channel);
-  if (!env.OPENCLAW_QA_CRABLINE_BIN?.trim()) {
-    const runtime = await loadCrablineRuntime(env);
-    const manifest = parseQaCrablineManifest(runtime.ManifestSchema, manifestInput);
-    await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-    const registry = runtime.createRegistry(manifest, manifestPath);
-    const provider: ProviderAdapter = registry.resolve(selection.channel, fixtureId);
-    const fixture = manifest.fixtures[0];
-    const config = manifest.providers[selection.channel];
-    try {
-      const probe = await provider.probe({
-        config,
-        fixture,
-        manifestPath,
-        providerId: selection.channel,
-        userName: manifest.userName,
-      });
-      return {
-        capabilityReport: {
-          command: ["node", "-e", "import('crabline')"],
-          manifestPath: path.basename(manifestPath),
-          result: {
-            configured: [{ adapter: selection.channel, platform: selection.channel }],
-            support: registry.catalog.filter((entry) => entry.platform === selection.channel),
-          },
+  const recorderPath = path.join(
+    params.outputDir,
+    "artifacts",
+    "crabline",
+    `${selection.channel}-fake-provider.jsonl`,
+  );
+  await fs.mkdir(path.dirname(recorderPath), { recursive: true });
+  const adapter = await runtime.startOpenClawCrablineAdapter({
+    channel: selection.channel,
+    openclawConfig: {},
+    recorderPath,
+  });
+  try {
+    await fs.writeFile(manifestPath, `${JSON.stringify(adapter.manifest, null, 2)}\n`, "utf8");
+    const probe = await probeCrablineTelegramServer(adapter.manifest);
+    const supportedChannels = await readSupportedCrablineChannels(params.env ?? process.env);
+    return {
+      capabilityReport: {
+        result: {
+          driver: "crabline",
+          supportedChannels,
+          selectedChannel: selection.channel,
         },
+      },
+      manifestPath: path.basename(manifestPath),
+      smoke: {
         manifestPath: path.basename(manifestPath),
-        smoke: {
-          command: ["node", "-e", "import('crabline').then(m=>m.createRegistry(...))"],
-          manifestPath: path.basename(manifestPath),
-          result: {
-            findings: [],
-            ok: true,
-            probe,
-          },
+        result: {
+          ok: true,
+          probe,
+          provider: adapter.manifest.provider,
+          endpoints: adapter.manifest.endpoints,
+          recorderPath: path.relative(params.outputDir, adapter.manifest.recorderPath),
         },
-      };
-    } finally {
-      await provider.cleanup?.();
-    }
+      },
+    };
+  } finally {
+    await adapter.close();
   }
-  await fs.writeFile(manifestPath, `${JSON.stringify(manifestInput, null, 2)}\n`, "utf8");
-  const providers = await runCrablineJsonCommand({
-    args: ["--config", manifestPath, "providers"],
-    cwd: params.outputDir,
-    env,
-  });
-  const doctor = await runCrablineJsonCommand({
-    args: ["--config", manifestPath, "doctor"],
-    cwd: params.outputDir,
-    env,
-  });
-  return {
-    capabilityReport: {
-      command: providers.result.command,
-      manifestPath: path.basename(manifestPath),
-      result: providers.json,
-    },
-    manifestPath: path.basename(manifestPath),
-    smoke: {
-      command: doctor.result.command,
-      manifestPath: path.basename(manifestPath),
-      result: doctor.json,
-    },
-  };
 }
 
 export function createQaCrablineChannelReportNotes(
@@ -290,9 +165,9 @@ export function createQaCrablineChannelReportNotes(
   }
 
   return [
-    `Channel driver: ${selection.channelDriver} for ${selection.channel}.`,
-    `Channel capability matrix: ${selection.capabilityMatrixPath}.`,
+    `Channel driver: ${selection.channelDriver} fake provider for ${selection.channel}.`,
+    `Channel capability report: ${selection.capabilityMatrixPath}.`,
     `Channel driver smoke: ${selection.smokeArtifactPath}.`,
-    "This is the openclaw/crabline channel-provider path; it is independent of the Canonical Multipass VM runner.",
+    "Crabline starts local provider-shaped servers; OpenClaw uses its normal channel adapter against those endpoints.",
   ];
 }

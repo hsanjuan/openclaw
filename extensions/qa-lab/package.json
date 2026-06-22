@@ -16,7 +16,7 @@
     "@openclaw/plugin-sdk": "workspace:*",
     "@openclaw/slack": "workspace:*",
     "@openclaw/whatsapp": "workspace:*",
-    "crabline": "github:openclaw/crabline#a6ce80ea479dbc2d07cc51564803b1e9d77c4d2b",
+    "crabline": "github:openclaw/crabline#98ee91be1d34316f757d927e48adc0c05adfa217",
     "openclaw": "2026.5.28"
   },
   "peerDependencies": {

@@ -25,6 +25,11 @@ const OPTIONAL_UNDECLARED_RUNTIME_IMPORTS = new Map<string, Set<string>>([
     // @discordjs/voice still probes the native addon in its dependency report path.
     new Set(["@discordjs/opus"]),
   ],
+  [
+    "extensions/qa-lab",
+    // QA Lab loads Crabline only for source-checkout smoke CI; keep it as a dev-only test tool.
+    new Set(["crabline"]),
+  ],
 ]);
 const INDIRECT_RUNTIME_DEPENDENCIES = new Map<string, Set<string>>([
   [
